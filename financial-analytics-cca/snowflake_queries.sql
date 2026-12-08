@@ -1,0 +1,40 @@
+-- Kavana P R | 1BY23CB028 | Consolidated worksheet
+USE ROLE ACCOUNTADMIN;
+CREATE WAREHOUSE IF NOT EXISTS FA_WH WAREHOUSE_SIZE='XSMALL' AUTO_SUSPEND=60 AUTO_RESUME=TRUE;
+CREATE DATABASE IF NOT EXISTS FA_DB;
+CREATE SCHEMA IF NOT EXISTS FA_DB.MARKET;
+USE WAREHOUSE FA_WH;
+USE SCHEMA FA_DB.MARKET;
+-- Run below only after uploading ALL_PRICES.
+SELECT ticker, COUNT(*) AS rows_loaded FROM all_prices GROUP BY ticker;
+CREATE OR REPLACE VIEW dedup AS SELECT ticker, trade_date::DATE AS trade_date, open, high, low, close, volume FROM all_prices QUALIFY ROW_NUMBER() OVER(PARTITION BY ticker,trade_date::DATE ORDER BY close DESC NULLS LAST,volume DESC NULLS LAST,open DESC NULLS LAST,high DESC NULLS LAST,low DESC NULLS LAST)=1;
+CREATE OR REPLACE VIEW aligned AS WITH dates AS (SELECT DISTINCT trade_date FROM dedup WHERE ticker='NSEI'), tickers AS (SELECT DISTINCT ticker FROM dedup), grid AS (SELECT t.ticker,d.trade_date,p.open,p.high,p.low,p.close AS original_close,p.volume FROM dates d CROSS JOIN tickers t LEFT JOIN dedup p ON p.ticker=t.ticker AND p.trade_date=d.trade_date) SELECT *, LAST_VALUE(IFF(original_close>0,original_close,NULL)) IGNORE NULLS OVER(PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS close FROM grid;
+CREATE OR REPLACE VIEW clean_prices AS SELECT * FROM aligned WHERE trade_date IN (SELECT trade_date FROM aligned GROUP BY trade_date HAVING COUNT(close)=7);
+CREATE OR REPLACE VIEW returns AS SELECT ticker,trade_date,close,LN(close/LAG(close) OVER(PARTITION BY ticker ORDER BY trade_date)) AS log_ret FROM clean_prices;
+CREATE OR REPLACE VIEW stock_returns AS SELECT * FROM returns WHERE ticker NOT IN ('NSEI','BTC_USD') AND log_ret IS NOT NULL;
+SELECT ticker,COUNT(*) AS aligned_rows,COUNT_IF(original_close IS NULL OR original_close<=0) AS gaps_filled FROM clean_prices GROUP BY ticker;
+SELECT ticker,COUNT(*) AS unique_rows FROM dedup GROUP BY ticker;
+CREATE OR REPLACE VIEW v_stats AS SELECT ticker,COUNT(log_ret) AS observations,AVG(log_ret) AS mean_ret,MEDIAN(log_ret) AS median_ret,STDDEV(log_ret) AS volatility,SKEW(log_ret) AS skewness,KURTOSIS(log_ret) AS kurtosis FROM returns WHERE log_ret IS NOT NULL GROUP BY ticker;
+CREATE OR REPLACE VIEW v_corr AS SELECT a.ticker AS stock_1,b.ticker AS stock_2,CORR(a.log_ret,b.log_ret) AS correlation FROM stock_returns a JOIN stock_returns b ON a.trade_date=b.trade_date GROUP BY 1,2;
+CREATE OR REPLACE VIEW v_norm100 AS SELECT ticker,trade_date,close,100*close/FIRST_VALUE(close) OVER(PARTITION BY ticker ORDER BY trade_date) AS idx100 FROM clean_prices WHERE ticker NOT IN ('NSEI','BTC_USD');
+CREATE OR REPLACE VIEW v_var AS SELECT ticker,-PERCENTILE_CONT(0.01) WITHIN GROUP(ORDER BY log_ret)*1000000 AS hist_var_1d, (2.326347874*STDDEV(log_ret)-AVG(log_ret))*1000000 AS param_var_1d,hist_var_1d*SQRT(9) AS hist_var_9d,param_var_1d*SQRT(9) AS param_var_9d FROM stock_returns GROUP BY ticker;
+CREATE OR REPLACE VIEW v_beta AS SELECT s.ticker,REGR_SLOPE(s.log_ret,m.log_ret) AS beta FROM stock_returns s JOIN returns m ON s.trade_date=m.trade_date AND m.ticker='NSEI' GROUP BY s.ticker;
+CREATE OR REPLACE VIEW v_rolling AS SELECT ticker,trade_date,log_ret,STDDEV(log_ret) OVER(PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) AS roll_vol_30 FROM stock_returns WHERE ticker='ADANIENT' QUALIFY COUNT(log_ret) OVER(PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW)=30;
+CREATE OR REPLACE VIEW v_anomalies AS SELECT r.*, (r.log_ret-s.mean_ret)/NULLIF(s.volatility,0) AS z_score FROM stock_returns r JOIN v_stats s ON r.ticker=s.ticker WHERE ABS(r.log_ret-s.mean_ret)>3*s.volatility;
+CREATE OR REPLACE VIEW v_anomaly_counts AS SELECT s.ticker,COUNT(a.trade_date) AS outlier_days FROM v_stats s LEFT JOIN v_anomalies a ON s.ticker=a.ticker WHERE s.ticker NOT IN ('NSEI','BTC_USD') GROUP BY s.ticker;
+SELECT * FROM v_stats;
+SELECT * FROM v_corr;
+SELECT * FROM v_var;
+SELECT * FROM v_beta;
+SELECT * FROM v_anomaly_counts;
+SELECT * FROM v_anomalies ORDER BY ABS(z_score) DESC;
+SELECT 0.04*0.45*900000 AS expected_loss,0.12*0.45*900000 AS stressed_loss;
+
+CREATE OR REPLACE VIEW v_annual AS SELECT ticker,AVG(log_ret)*252 AS annual_return,STDDEV(log_ret)*SQRT(252) AS annual_volatility FROM stock_returns GROUP BY ticker;
+CREATE OR REPLACE VIEW v_cov AS SELECT a.ticker AS stock_1,b.ticker AS stock_2,COVAR_SAMP(a.log_ret,b.log_ret)*252 AS covariance FROM stock_returns a JOIN stock_returns b ON a.trade_date=b.trade_date GROUP BY 1,2;
+CREATE OR REPLACE VIEW v_candle AS SELECT trade_date,open,high,low,close,volume FROM dedup WHERE ticker='ADANIENT' AND trade_date BETWEEN '2025-10-01' AND '2025-10-31';
+SELECT * FROM v_annual;
+SELECT * FROM v_cov;
+SELECT * FROM v_rolling ORDER BY roll_vol_30 DESC LIMIT 10;
+SELECT * FROM v_candle;
+SELECT * FROM v_stats WHERE ticker <> 'NSEI';
